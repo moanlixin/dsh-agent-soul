@@ -63,17 +63,6 @@ jobs:
           echo "udid=$UDID" >> "$GITHUB_OUTPUT"
           xcrun simctl boot "$UDID" || true
 
-      - name: SoulCore 的 XCTest（iOS 模拟器）
-        id: soulcore
-        continue-on-error: true
-        working-directory: mobile/ios/SoulCore
-        run: |
-          set -o pipefail
-          xcodebuild -list -json > schemes.json || true
-          SCHEME=$(python3 -c 'import json; s=json.load(open("schemes.json")).get("workspace", {}).get("schemes", []); print("SoulCore-Package" if "SoulCore-Package" in s else "SoulCore")' 2>/dev/null || echo SoulCore)
-          echo "scheme=$SCHEME"
-          xcodebuild test -scheme "$SCHEME" -destination "id=${{ steps.sim.outputs.udid }}" 2>&1 | tee "$GITHUB_WORKSPACE/soulcore-test.log"
-
       - name: XcodeGen 生成 App 工程
         id: xcodegen
         continue-on-error: true
@@ -82,14 +71,16 @@ jobs:
           brew install xcodegen
           xcodegen generate
 
-      - name: App 测试（iOS 模拟器）
+      # SoulCore 的 XCTest 托管在 App 里跑（SoulCoreHostedTests）：SwiftPM 测试包在模拟器上没有 Keychain 权限（-34018）。
+      # 这一步不能关签名：模拟器上用 ad-hoc 签名（CODE_SIGN_IDENTITY "-"），Keychain 权限来自 entitlements。
+      - name: App 测试（SoulCore 托管测试 + UI 测试，iOS 模拟器）
         id: apptest
         if: steps.xcodegen.outcome == 'success'
         continue-on-error: true
         working-directory: mobile/ios/AgentSoul
         run: |
           set -o pipefail
-          xcodebuild test -project AgentSoul.xcodeproj -scheme AgentSoul -destination "id=${{ steps.sim.outputs.udid }}" CODE_SIGNING_ALLOWED=NO 2>&1 | tee "$GITHUB_WORKSPACE/app-test.log"
+          xcodebuild test -project AgentSoul.xcodeproj -scheme AgentSoul -destination "id=${{ steps.sim.outputs.udid }}" 2>&1 | tee "$GITHUB_WORKSPACE/app-test.log"
 
       - name: 未签名 .ipa（真机 arm64，旁载用）
         id: ipa
@@ -111,7 +102,6 @@ jobs:
         with:
           name: ios-results
           path: |
-            soulcore-test.log
             app-test.log
             ipa-build.log
             AgentSoul-unsigned.ipa
@@ -120,10 +110,8 @@ jobs:
       - name: 汇总
         if: always()
         run: |
-          echo "SoulCore 测试：${{ steps.soulcore.outcome }}"
           echo "XcodeGen：${{ steps.xcodegen.outcome }}"
-          echo "App 测试：${{ steps.apptest.outcome }}"
+          echo "App 测试（含 SoulCore 托管测试）：${{ steps.apptest.outcome }}"
           echo "未签名 ipa：${{ steps.ipa.outcome }}"
-          test "${{ steps.soulcore.outcome }}" = success
           test "${{ steps.apptest.outcome }}" = success
           test "${{ steps.ipa.outcome }}" = success
