@@ -7,6 +7,11 @@ on:
   push:
     branches: [ci/mobile-ios]
   workflow_dispatch:
+    inputs:
+      runner:
+        description: "macOS 运行器标签（macos-15-intel / macos-15）"
+        required: false
+        default: macos-15-intel
 
 concurrency:
   group: mobile-ios
@@ -14,7 +19,9 @@ concurrency:
 
 jobs:
   ios:
-    runs-on: macos-15
+    # 12-10 起 macOS arm64 运行器连续三次「The job was not acquired by Runner … capacity constraints」，
+    # 默认改用 Intel 版（模拟器为 x86_64，xtask ios 本来就编 x86_64-apple-ios）；手动触发时可选回 macos-15。
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
     timeout-minutes: 150
     env:
       CARGO_INCREMENTAL: "0"
@@ -44,10 +51,11 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             mobile/target
-          key: ios-cargo-${{ hashFiles('mobile/Cargo.lock', 'mobile/rust-toolchain.toml') }}-${{ github.sha }}
+          # 缓存键带上 CPU 架构：arm64 和 x86_64 的宿主产物（构建脚本、过程宏）不能混用
+          key: ios-cargo-${{ runner.arch }}-${{ hashFiles('mobile/Cargo.lock', 'mobile/rust-toolchain.toml') }}-${{ github.sha }}
           restore-keys: |
-            ios-cargo-${{ hashFiles('mobile/Cargo.lock', 'mobile/rust-toolchain.toml') }}-
-            ios-cargo-
+            ios-cargo-${{ runner.arch }}-${{ hashFiles('mobile/Cargo.lock', 'mobile/rust-toolchain.toml') }}-
+            ios-cargo-${{ runner.arch }}-
 
       - name: cargo xtask ios
         id: xtask
@@ -63,7 +71,7 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             mobile/target
-          key: ios-cargo-${{ hashFiles('mobile/Cargo.lock', 'mobile/rust-toolchain.toml') }}-${{ github.sha }}
+          key: ios-cargo-${{ runner.arch }}-${{ hashFiles('mobile/Cargo.lock', 'mobile/rust-toolchain.toml') }}-${{ github.sha }}
 
       - name: 选模拟器
         id: sim
