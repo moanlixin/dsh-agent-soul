@@ -34,19 +34,36 @@ jobs:
           rustup target add aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios
           rustc --version
 
-      - uses: actions/cache@v4
+      # 缓存分开还原 / 保存：后面的测试失败时也要把 Rust 产物存下来，下一轮不用从头编
+      - name: 还原 cargo 缓存
+        id: cargo-cache
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             mobile/target
-          key: ios-cargo-${{ hashFiles('mobile/Cargo.lock', 'mobile/rust-toolchain.toml') }}
-          restore-keys: ios-cargo-
+          key: ios-cargo-${{ hashFiles('mobile/Cargo.lock', 'mobile/rust-toolchain.toml') }}-${{ github.sha }}
+          restore-keys: |
+            ios-cargo-${{ hashFiles('mobile/Cargo.lock', 'mobile/rust-toolchain.toml') }}-
+            ios-cargo-
 
       - name: cargo xtask ios
+        id: xtask
         working-directory: mobile
         run: cargo xtask ios
+
+      - name: 保存 cargo 缓存
+        if: always() && steps.xtask.outcome == 'success'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            mobile/target
+          key: ios-cargo-${{ hashFiles('mobile/Cargo.lock', 'mobile/rust-toolchain.toml') }}-${{ github.sha }}
 
       - name: 选模拟器
         id: sim
@@ -67,9 +84,20 @@ jobs:
         id: xcodegen
         continue-on-error: true
         working-directory: mobile/ios/AgentSoul
+        # 不依赖 brew（第二轮里运行器上的 Homebrew 沙箱出错）：直接下 XcodeGen 官方发布的二进制，失败再退回 brew
         run: |
-          brew install xcodegen
-          xcodegen generate
+          set -e
+          URL=$(curl -fsSL -H "Authorization: Bearer ${{ github.token }}" https://api.github.com/repos/yonaskolb/XcodeGen/releases/latest \
+            | python3 -c 'import json, sys; print(next(a["browser_download_url"] for a in json.load(sys.stdin)["assets"] if a["name"] == "xcodegen.zip"))' || true)
+          if [ -n "$URL" ] && curl -fsSL -o "$RUNNER_TEMP/xcodegen.zip" "$URL"; then
+            unzip -q -o "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP/xcodegen"
+            XG=$(find "$RUNNER_TEMP/xcodegen" -type f -name xcodegen -perm -u+x | head -1)
+          else
+            HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen
+            XG=$(command -v xcodegen)
+          fi
+          "$XG" --version
+          "$XG" generate
 
       # SoulCore 的 XCTest 托管在 App 里跑（SoulCoreHostedTests）：SwiftPM 测试包在模拟器上没有 Keychain 权限（-34018）。
       # 这一步不能关签名：模拟器上用 ad-hoc 签名（CODE_SIGN_IDENTITY "-"），Keychain 权限来自 entitlements。
