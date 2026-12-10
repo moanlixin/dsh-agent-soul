@@ -20,6 +20,7 @@ pub mod compact;
 pub mod components;
 pub mod config;
 pub mod continuity;
+pub mod diagnose;
 pub mod doctor;
 pub mod echo;
 pub mod events;
@@ -36,9 +37,12 @@ pub mod paths;
 pub mod placeholder;
 pub mod ptr;
 pub mod redact;
+pub mod restore;
 pub mod session;
 pub mod skeleton;
+pub mod storage;
 pub mod tools;
+pub mod usage;
 
 /// soul-core 的版本号（随 workspace）。
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
