@@ -427,6 +427,7 @@ impl SoulEngine {
     /// 查会话、账本、书房三个面。参数不对报 `Invalid`（`field` 为 `query` / `since` / `until`）；
     /// 给了 `session_id` 但活动区、归档区都没有这个会话报 `NotFound`。
     pub async fn echo_search(&self, query: EchoQuery) -> Result<EchoResult, SoulError> {
+        self.inner.alive()?;
         let plan = Plan::new(query)?;
         let inner: Arc<Inner> = self.inner.clone();
         let task = self.inner.rt().spawn_blocking(move || run_search(&inner, &plan));
@@ -435,12 +436,18 @@ impl SoulEngine {
 
     /// 会话正文全文检索：等于 `echo_search(surfaces = [Sessions], mode = All, fresh = true)`。
     pub async fn search_sessions(&self, query: String, limit: u32) -> Result<EchoResult, SoulError> {
+        self.inner.alive()?;
         self.echo_search(EchoQuery { query, surfaces: vec![EchoSurface::Sessions], mode: SearchMode::All, limit, fresh: true, ..Default::default() }).await
     }
 
     /// 打开一个门牌，取回原文和前后各 `context` 帧 / 行（最多 20）。和模型工具 `soul_frame`、`soul_echo_open` 同一套。
     /// 门牌格式不对或指向书房以外报 `Invalid(code = PTR_INVALID, field = ptr)`，不存在报 `NotFound`。
-    pub fn echo_open(&self, ptr: String, context: u32) -> Result<EchoOpened, SoulError> {
+    ///
+    /// 参数不能叫 `ptr`：UniFFI 生成的底层声明里，对象句柄参数就叫 `ptr`，同名会让 Kotlin 报 REDECLARATION、
+    /// C 头文件重复定义参数（tests/p17_ffi_names.rs 的守卫测试会拦）。报错里的 `field` 仍写 `ptr`，那是「门牌」这个字段的名字。
+    pub fn echo_open(&self, pointer: String, context: u32) -> Result<EchoOpened, SoulError> {
+        self.inner.alive()?;
+        let ptr = pointer;
         let inner = &self.inner;
         // 归档区的会话：直接把引擎自己的归档区交给 open_ptr（它先查传进去的这一区），
         // 这样读路径带着引擎的整体只读标记，索引对不上时也只在内存里重建
