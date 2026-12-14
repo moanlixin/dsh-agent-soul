@@ -27,6 +27,8 @@ pub(crate) struct TestIo {
     pub steers: Arc<StdMutex<Vec<String>>>,
     /// 收到的主动想起事件。
     pub recalls: StdMutex<Vec<RecallNote>>,
+    /// 批准时选「本会话允许同类」（H-02）。
+    pub for_session: bool,
 }
 
 impl TestIo {
@@ -42,6 +44,7 @@ impl TestIo {
             answers: Default::default(),
             steers: Default::default(),
             recalls: Default::default(),
+            for_session: false,
         }
     }
 }
@@ -67,7 +70,7 @@ impl TurnIo for TestIo {
         self.approvals.lock().unwrap().push(req.clone());
         let reply = if self.approve {
             let t = self.tickets.lock().unwrap().issue(&req.tool, &req.args, req.level, None, now_ms());
-            ApprovalReply::Approved { ticket_id: t.id }
+            if self.for_session { ApprovalReply::ApprovedForSession { ticket_id: t.id } } else { ApprovalReply::Approved { ticket_id: t.id } }
         } else {
             ApprovalReply::Denied
         };
@@ -175,6 +178,37 @@ async fn max_steps_and_repeat_fuse() {
     let reqs = h.llm.requests();
     assert!(reqs[4].tail.as_deref().unwrap().contains("===== 执行策略提醒 ====="), "第 4 次之后的下一步包尾里有提醒");
     assert!(!reqs[5].tail.as_deref().unwrap().contains("执行策略提醒"), "提醒只给一次");
+}
+
+/// 行为监督（H-01）：每次换一个不存在的路径读文件，参数都不同（死循环守卫拦不住），报错高度相似 →
+/// 第 3 步轻推、隔 3 步再推一次（「最后一次」），之后还在循环就停止本回合。
+#[tokio::test]
+async fn watchdog_nudges_on_fuzzy_error_loop_then_breaks() {
+    let steps: Vec<Script> = (1..=20).map(|i| Script::tools(vec![call(&format!("c{i}"), "read_file", json!({"path": format!("notes/missing-{i:02}.md")}))])).collect();
+    let h = harness(ScriptedLlm::new(steps));
+    let r = h.lp.run(TurnInput::user(&h.sid, "把笔记一篇篇读出来"), &io(&h), &CancellationToken::new()).await;
+    assert!(matches!(&r.outcome, Outcome::LoopFused { reason } if reason.contains("行为监督") && reason.contains("error_loop")), "{:?}", r.outcome);
+    assert_eq!(r.calls, 9, "第 3 步推、第 6 步再推、第 9 步停");
+    let events: Vec<Value> = frames(&h).iter().filter(|f| f.kind == "event").map(|f| Value::Object(f.fields.clone())).collect();
+    let kinds: Vec<&str> = events.iter().map(|e| e["kind"].as_str().unwrap()).collect();
+    assert_eq!(kinds, ["watchdog-nudge", "watchdog-nudge", "watchdog-break"]);
+    assert_eq!((events[0]["step"].as_u64(), events[0]["signal"].as_str(), events[0]["nudgeCount"].as_u64()), (Some(3), Some("error_loop"), Some(1)));
+    assert_eq!((events[1]["step"].as_u64(), events[1]["nudgeCount"].as_u64()), (Some(6), Some(2)));
+    let reqs = h.llm.requests();
+    assert!(reqs[3].tail.as_deref().unwrap().contains("===== 行为监督提醒 ====="), "轻推后的下一步包尾里有提醒");
+    assert!(!reqs[4].tail.as_deref().unwrap().contains("行为监督提醒"), "提醒只给一次");
+    assert!(reqs[6].tail.as_deref().unwrap().contains("最后一次"));
+    // 回合结束后体征还读得到（FFI 19 的 WatchdogVitals）
+    let st = h.lp.watchdog_stats(&h.sid).expect("跑过回合就有");
+    assert_eq!((st.enabled, st.nudge_count, st.max_nudges, st.broke, st.last_signal.as_deref()), (true, 2, 2, true, Some("error_loop")));
+
+    // 关掉行为监督：照样跑满（这里由步数上限收尾）
+    let steps: Vec<Script> = (1..=6).map(|i| Script::tools(vec![call(&format!("c{i}"), "read_file", json!({"path": format!("notes/missing-{i:02}.md")}))])).collect();
+    let cfg = LoopConfig { max_steps: 6, watchdog: crate::agent::watchdog::WatchdogConfig { enabled: false, ..Default::default() }, ..Default::default() };
+    let h = harness_with(ScriptedLlm::new(steps), ToolRegistry::standard(), vec![], cfg, false);
+    let r = h.lp.run(TurnInput::user(&h.sid, "读"), &io(&h), &CancellationToken::new()).await;
+    assert_eq!(r.outcome, Outcome::StepLimit);
+    assert!(!frames(&h).iter().any(|f| f.sub_kind().is_some_and(|k| k.starts_with("watchdog"))));
 }
 
 struct Slow {
@@ -425,6 +459,87 @@ async fn promise_needs_approval_ticket() {
     assert!(res.str_field("content").unwrap().contains("CAPABILITY_APPROVAL_REQUIRED"));
 }
 
+/// 4 档会话权限（H-02）：default 问改动、本会话允许同类以后不再问；plan 直接拒；auto 特权操作也不问；
+/// 默认档保持以前的行为（accept-edits）；换档清空同类许可；自主回合不受档位影响。
+#[tokio::test]
+async fn session_permission_modes() {
+    let two_writes = || {
+        ScriptedLlm::new([
+            Script::tools(vec![call("w1", "write_file", json!({"path": "a.md", "content": "1"}))]),
+            Script::tools(vec![call("w2", "write_file", json!({"path": "b.md", "content": "2"}))]),
+            Script::text("写好了"),
+        ])
+    };
+    let results = |h: &H| -> Vec<String> { frames(h).into_iter().filter(|f| f.kind == "tool_result").map(|f| f.str_field("content").unwrap().to_string()).collect() };
+
+    // 默认档（没单独设）：以前的行为，改动不问
+    let h = harness(two_writes());
+    assert_eq!(h.lp.permission_mode(&h.sid), PermissionMode::AcceptEdits);
+    let io0 = io(&h);
+    h.lp.run(TurnInput::user(&h.sid, "写两个"), &io0, &CancellationToken::new()).await;
+    assert!(io0.approvals.lock().unwrap().is_empty());
+
+    // default：两次改动各问一次
+    let h = harness(two_writes());
+    h.lp.set_permission_mode(&h.sid, Some(PermissionMode::Default));
+    let io1 = io(&h);
+    h.lp.run(TurnInput::user(&h.sid, "写两个"), &io1, &CancellationToken::new()).await;
+    assert_eq!(io1.approvals.lock().unwrap().len(), 2);
+    assert!(results(&h).iter().all(|c| !c.contains("失败")), "{:?}", results(&h));
+
+    // default + 本会话允许同类：只问第一次，落 permission-grant 事件
+    let h = harness(two_writes());
+    h.lp.set_permission_mode(&h.sid, Some(PermissionMode::Default));
+    let mut io2 = io(&h);
+    io2.for_session = true;
+    h.lp.run(TurnInput::user(&h.sid, "写两个"), &io2, &CancellationToken::new()).await;
+    assert_eq!(io2.approvals.lock().unwrap().len(), 1);
+    assert_eq!(h.lp.session_grants(&h.sid), vec![ActionCategory::Edit]);
+    assert!(frames(&h).iter().any(|f| f.sub_kind() == Some("permission-grant") && f.str_field("category") == Some("edit")));
+    // 换档清空同类许可；设回同一档不清
+    h.lp.set_permission_mode(&h.sid, Some(PermissionMode::Default));
+    assert_eq!(h.lp.session_grants(&h.sid), vec![ActionCategory::Edit]);
+    h.lp.set_permission_mode(&h.sid, Some(PermissionMode::Plan));
+    assert!(h.lp.session_grants(&h.sid).is_empty());
+
+    // plan：改动直接拒，不弹窗
+    let h = harness(two_writes());
+    h.lp.set_permission_mode(&h.sid, Some(PermissionMode::Plan));
+    let io3 = io(&h);
+    h.lp.run(TurnInput::user(&h.sid, "写两个"), &io3, &CancellationToken::new()).await;
+    assert!(io3.approvals.lock().unwrap().is_empty());
+    assert!(results(&h).iter().all(|c| c.contains("PERMISSION_PLAN_READONLY")), "{:?}", results(&h));
+
+    // auto：L3（写 promise）也不问
+    let h = harness(ScriptedLlm::new([Script::tools(vec![call("p", "soul_ledger_append", json!({"type": "promise", "text": "明天提醒你"}))]), Script::text("好")]));
+    h.lp.set_permission_mode(&h.sid, Some(PermissionMode::Auto));
+    let io4 = io(&h);
+    h.lp.run(TurnInput::user(&h.sid, "答应我"), &io4, &CancellationToken::new()).await;
+    assert!(io4.approvals.lock().unwrap().is_empty());
+    assert!(!results(&h)[0].contains("CAPABILITY_APPROVAL"), "{:?}", results(&h));
+
+    // 特权操作（L3，写 promise）选了「本会话允许同类」也只算这一次，不记许可（每次都要人签）
+    let h = harness(ScriptedLlm::new([Script::tools(vec![call("p", "soul_ledger_append", json!({"type": "promise", "text": "明天提醒你"}))]), Script::text("好")]));
+    h.lp.set_permission_mode(&h.sid, Some(PermissionMode::Default));
+    let mut io6 = io(&h);
+    io6.for_session = true;
+    h.lp.run(TurnInput::user(&h.sid, "答应我"), &io6, &CancellationToken::new()).await;
+    assert_eq!(io6.approvals.lock().unwrap().len(), 1);
+    assert!(h.lp.session_grants(&h.sid).is_empty());
+    assert!(!frames(&h).iter().any(|f| f.sub_kind() == Some("permission-grant")));
+
+    // 自主回合不看档位：auto 也照旧拒绝改动
+    let h = harness(two_writes());
+    h.lp.set_permission_mode(&h.sid, Some(PermissionMode::Auto));
+    let io5 = io(&h);
+    h.lp.run(TurnInput { origin: Origin::Autonomy, ..TurnInput::user(&h.sid, "自主") }, &io5, &CancellationToken::new()).await;
+    assert!(results(&h)[0].contains("CAPABILITY_APPROVAL_REQUIRED"));
+
+    // 回到默认档
+    h.lp.set_permission_mode(&h.sid, None);
+    assert_eq!((h.lp.permission_mode(&h.sid), h.lp.permission_mode_explicit(&h.sid)), (PermissionMode::AcceptEdits, None));
+}
+
 /// 整体只读：表外（写）的调用一律 SOUL_READONLY，读照常。
 #[tokio::test]
 async fn whole_read_only_rejects_writes() {
@@ -542,9 +657,15 @@ async fn watermark_triggers_compaction_before_request() {
     assert!(!cps.is_empty(), "到水位后应当压缩过");
     assert_eq!(cps[0].str_field("reason"), Some("watermark"));
     assert!(frames(&h).iter().any(|f| f.kind == "event" && f.sub_kind() == Some("huanqi-native-compact")));
-    // 压缩之后的请求里带着检查点（summary 渲染成 system 消息）
+    // 压缩之后的请求里带着检查点：user 消息开头的 [CHECKPOINT_CONTEXT] 块（电脑端 v3.3.0），不再是中间的 system
     let last = h.llm.requests().last().cloned().unwrap();
-    assert!(last.messages.iter().any(|m| m["role"] == "system" && m["content"].as_str().unwrap_or("").contains("会话检查点")), "{:?}", last.messages);
+    let text_of = |m: &serde_json::Value| m["content"].as_str().map(str::to_string).unwrap_or_else(|| m["content"][0]["text"].as_str().unwrap_or("").to_string());
+    assert!(
+        last.messages.iter().any(|m| m["role"] == "user" && text_of(m).starts_with(crate::agent::context::CHECKPOINT_CONTEXT_TAG) && text_of(m).contains("会话检查点")),
+        "{:?}",
+        last.messages
+    );
+    assert_eq!(last.messages.iter().filter(|m| m["role"] == "system").count(), 1, "只有开头那一条 system");
     assert!(!h.llm.fill_requests().is_empty(), "先尝试了模型填写（失败后退回规则版）");
 }
 
