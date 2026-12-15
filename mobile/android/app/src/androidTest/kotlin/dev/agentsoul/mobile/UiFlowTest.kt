@@ -459,6 +459,45 @@ class UiFlowTest {
         }
     }
 
+    /**
+     * U-14 社区主题：调试包里「从内置样本导入」→ 审核通过 → 导入 → 应用（背景图不画）→ 再导入一次问覆盖 → 删除。
+     * 结尾把外观设置和导入的主题都收回去。
+     */
+    @Test
+    fun i2_communityThemeImportApplyDelete() {
+        ensureOnboarded()
+        val prefs = dev.agentsoul.mobile.ui.theme.ThemePrefs.get(app)
+        val themes = dev.agentsoul.mobile.ui.theme.community.CommunityThemes.get(app)
+        try {
+            rule.onNodeWithTag("tab_settings").performClick()
+            waitTag("open_appearance")
+            rule.onNodeWithTag("open_appearance").performScrollTo().performClick()
+            waitTag("community_card")
+            rule.onNodeWithTag("community_sample").performScrollTo().performClick()
+            waitTag("community_report")
+            waitText("审核通过")
+            waitText("未校验完整性")
+            rule.onNodeWithTag("community_report_ok").performClick()
+            rule.waitUntil(5_000) { themes.exists("sample-paper") }
+            rule.onNodeWithTag("community_apply_sample-paper").performScrollTo().performClick()
+            rule.waitUntil(5_000) { prefs.state.value.communityId == "sample-paper" }
+            // 社区主题不画背景图
+            rule.waitUntil(5_000) { !exists("theme_backdrop") }
+            // 再导入一次：同 id，问要不要覆盖
+            rule.onNodeWithTag("community_sample").performScrollTo().performClick()
+            rule.onNodeWithTag("community_report_ok").performClick()
+            waitTag("community_overwrite")
+            rule.onNodeWithTag("community_overwrite").performClick()
+            // 删掉正在用的：回到旗舰主题
+            rule.onNodeWithTag("community_delete_sample-paper").performScrollTo().performClick()
+            rule.waitUntil(5_000) { !themes.exists("sample-paper") && prefs.state.value.communityId == null }
+        } finally {
+            prefs.setCommunity(null)
+            themes.delete("sample-paper")
+            prefs.setTheme(null)
+        }
+    }
+
     /** 灵境：舞台位置和遥测卡都在；遥测里能看到账本行数和模型。 */
     @Test
     fun j_stageShowsTelemetry() {
@@ -1237,7 +1276,7 @@ class UiFlowTest {
         waitTurnEnded()
         // 打书签
         rule.onNodeWithTag("lung_toggle").performClick()
-        rule.onNodeWithTag("lung_timeline").performScrollTo().performClick()
+        rule.onNodeWithTag("lung_timeline").performClick()
         waitTag("timeline_sheet")
         rule.onNodeWithTag("timeline_label").performTextInput("定稿前")
         rule.onNodeWithTag("timeline_bookmark").performClick()
@@ -1250,7 +1289,7 @@ class UiFlowTest {
         waitText("回二")
         waitTurnEnded()
         // 回溯到书签：先预览，确认后执行
-        rule.onNodeWithTag("lung_timeline").performScrollTo().performClick()
+        rule.onNodeWithTag("lung_timeline").performClick()
         waitTag("timeline_sheet")
         val rewindBtn = SemanticsMatcher("回溯按钮") { n -> n.config.getOrNull(SemanticsProperties.TestTag)?.startsWith("timeline_rewind_cp_") == true }
         rule.waitUntil(10_000) { rule.onAllNodes(rewindBtn).fetchSemanticsNodes().isNotEmpty() }
