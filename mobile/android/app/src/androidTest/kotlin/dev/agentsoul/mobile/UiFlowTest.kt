@@ -535,8 +535,16 @@ class UiFlowTest {
         waitTag("tool_full_text")
         rule.onAllNodes(hasTestTag("tool_full_text")).onFirst().performClick()
         waitTag("tool_full_text_body")
+        val fullTextRead = { rule.onAllNodes(hasText("共 ", substring = true), useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty() }
+        // 读完（标题出「共 N 字」）或读失败（弹层自己显示错误）都会落定，不会一直停在「读取中」
         try {
-            rule.waitUntil(30_000) { rule.onAllNodes(hasText("共 ", substring = true), useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty() }
+            rule.waitUntil(30_000) { fullTextRead() || exists("tool_full_text_error") }
+        } catch (e: Throwable) {
+            throw AssertionError("「完整输出」既没读完也没报错：正文「${textOf("tool_full_text_body")?.take(80)}」", e)
+        }
+        assertTrue("「完整输出」读失败：${unmergedText("tool_full_text_error")}", !exists("tool_full_text_error"))
+        try {
+            rule.waitUntil(5_000) { fullTextRead() }
         } catch (e: Throwable) {
             throw AssertionError("「完整输出」一直没读出来：正文「${textOf("tool_full_text_body")?.take(80)}」，对话页错误「${textOf("chat_error")}」", e)
         }
@@ -1149,6 +1157,8 @@ class UiFlowTest {
         rule.waitUntil(15_000) { enabled("memsync_preview") }
         rule.onNodeWithTag("memsync_preview").performScrollTo().performClick()
         waitTag("memsync_preview_card", 30_000)
+        // 同一页上第二次预览时，上一次的预览卡还在，上面那句马上就过了；新预览算完以前「确认同步」是禁用的，等它可用
+        rule.waitUntil(30_000) { enabled("memsync_run") }
         rule.onNodeWithTag("memsync_run").performScrollTo().assertIsEnabled().performClick()
         waitTag("memsync_report", 30_000)
     }
@@ -1299,7 +1309,21 @@ class UiFlowTest {
         waitTag("rewound_strip")
         waitTag("rewind_divider")
         val away = SemanticsMatcher("画灰的帧") { n -> n.config.getOrNull(SemanticsProperties.TestTag)?.startsWith("rewound_away_") == true }
-        rule.waitUntil(10_000) { rule.onAllNodes(away, useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty() }
+        // 肺活量条展开着（FFI 20 多了「聚焦」）、底下又有撤销条，列表可见高度变小；画灰的帧在分隔线上方，
+        // LazyColumn 只生成看得见的项：先收起肺活量条，再在列表里滚到画灰的那一项
+        rule.onNodeWithTag("lung_toggle").performClick()
+        rule.waitUntil(5_000) { !exists("lung_timeline") }
+        rule.onNodeWithTag("chat_list").performScrollToNode(away)
+        try {
+            rule.waitUntil(10_000) { rule.onAllNodes(away, useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty() }
+        } catch (e: Throwable) {
+            // 带上现场：分隔线写的「跳过 N 帧」是内核给的；N = 0 说明内核没给帧打 rewoundAway
+            throw AssertionError(
+                "等不到画灰的帧；分隔线「${unmergedText("rewind_divider")}」，撤销条「${unmergedText("rewound_strip")}」，" +
+                    "第二句还在=${rule.onAllNodes(hasText("灯塔第二句", substring = true), useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty()}",
+                e,
+            )
+        }
         // 撤销：回到回溯前，撤销条消失
         rule.onNodeWithTag("rewind_undo").performClick()
         waitText("已撤销回溯")
@@ -1332,7 +1356,18 @@ class UiFlowTest {
         rule.onNodeWithTag("lung_toggle").performClick()
         rule.onNodeWithTag("lung_focus").performClick()
         waitTag("focus_sheet")
-        waitTag("focus_note_new")
+        try {
+            waitTag("focus_note_new")
+        } catch (e: Throwable) {
+            // 带上现场：还在「读取中…」= focusState 没返回；有 focus_error = 报错了；便签满了也不出输入框
+            throw AssertionError(
+                "等不到 focus_note_new；focus_error「${unmergedText("focus_error")}」，" +
+                    "读取中=${rule.onAllNodes(hasText("读取中", substring = true), useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty()}，" +
+                    "便签计数在=${rule.onAllNodes(hasText("已用 ", substring = true), useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty()}，" +
+                    "目标行在=${exists("focus_goal")}",
+                e,
+            )
+        }
         rule.onNodeWithTag("focus_note_new").performScrollTo().performTextInput("别动 main 分支")
         rule.onNodeWithTag("focus_note_add").performScrollTo().performClick()
         waitTag("focus_note_0")
@@ -1364,6 +1399,13 @@ class UiFlowTest {
     /** 输入框里现在的内容（不是标签文字）。 */
     private fun inputOf(tag: String): String? =
         rule.onAllNodes(hasTestTag(tag)).fetchSemanticsNodes().firstOrNull()?.config?.getOrNull(SemanticsProperties.EditableText)?.text
+
+    /** 未合并树上某个 tag 下面所有文字（失败信息用）。 */
+    private fun unmergedText(tag: String): String =
+        rule.onAllNodes(hasTestTag(tag), useUnmergedTree = true).fetchSemanticsNodes().joinToString(" | ") { n ->
+            (n.config.getOrNull(SemanticsProperties.Text)?.joinToString { it.text } ?: "") +
+                n.children.joinToString(" ") { c -> c.config.getOrNull(SemanticsProperties.Text)?.joinToString { it.text } ?: "" }
+        }
 
     private fun textOf(tag: String): String? =
         rule.onAllNodes(hasTestTag(tag)).fetchSemanticsNodes().firstOrNull()?.config?.getOrNull(SemanticsProperties.Text)?.joinToString { it.text }

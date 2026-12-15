@@ -1547,7 +1547,7 @@ App 作为 ACP（Agent Client Protocol v1）客户端，经 WebSocket 连到电�
 | `emotionPresets(): List<EmotionPresetInfo>` | 同步 | — | 5 档：`balanced` / `lively` / `gentle` / `tsundere` / `calm`，文字由内核给 |
 | `setEmotionPreset(code: String)` | 同步 | 抛 | 立即生效；不认识的报 `Invalid(field = code)`；整体只读报 `ReadOnly` |
 | `setEmotionInject(enabled: Boolean)` | 同步 | 抛 | 情绪进提示词的开关，默认开；整体只读报 `ReadOnly` |
-| `setEmotionPublicScene(public: Boolean)` | 同步 | 抛 | 公开场景标志，默认关；整体只读报 `ReadOnly` |
+| `setEmotionPublicScene(enabled: Boolean)` | 同步 | 抛 | 公开场景标志，默认关；整体只读报 `ReadOnly`。参数原来叫 `public`，是 ArkTS 保留字、鸿蒙绑定编不过，已改名 |
 | `TurnSummary.emotion: EmotionStateView? = null` | | | 用户回合结束时附上；自主、续跑回合为 null |
 
 - `EmotionStateView`：
@@ -1615,6 +1615,10 @@ App 作为 ACP（Agent Client Protocol v1）客户端，经 WebSocket 连到电�
   - 界面**不要**自己启停这个服务，也不要靠页面存活来保活回合：ViewModel 销毁时只 `close()` 句柄，不取消回合。
 - **WorkManager**
   - `soul-heartbeat`（`HeartbeatWorker`）只跑 S1–S7。
+    - 其中 S2h 是记忆自净定期扫描（K-15，★ 手机独有，电脑端只能手动扫），排在 S2 之后。
+    - 只在 `Periodic` / `Manual` 触发时跑；隔 24 小时以上才扫；剩余截止时间不到 3 秒就留到下次。
+    - 只读全量扫，数出还没隔离的候选，写进 `hub/echo-hygiene-hint.json`；绝不自动隔离，也不进提示词和收件箱。
+    - 结果先在 `HeartbeatOutcome.steps` 里 S2h 一步的 `note` 带出来；下一版 FFI 加 `hygieneHint()` 读这个文件，给治理页上角标。
   - `soul-autonomy`（`AutonomyWorker`）只跑 S8，要求联网，只在自主开关打开时排期。
   - 每次的截止时间是 9 分钟，一律返回 success，不追补。
   - 界面**不要**自己排周期任务；改了自主设置后调 `WorkScheduler.schedule(context, engine)`。
