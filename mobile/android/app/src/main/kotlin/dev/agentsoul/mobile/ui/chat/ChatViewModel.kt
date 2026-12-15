@@ -313,6 +313,8 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 runCatching { h?.close() }
                 // 步数到顶（A33）：对话末尾给「继续执行」横幅；别的结束状态把旧横幅清掉
                 _ui.update { it.copy(lastUsage = fin.usage, stepLimit = if (fin.outcome == TurnOutcome.STEP_LIMIT) StepLimitHit(sid, fin.steps) else null) }
+                // 用户回合结束时内核附上演化后的情绪（FFI 21 §1.21 B）：给灵境当底色
+                fin.emotion?.let { e -> dev.agentsoul.mobile.ui.stage.StageMood.setEmotion(dev.agentsoul.mobile.ui.stage.EmotionTint(e.valence.toFloat(), e.arousal.toFloat(), e.dominant)) }
                 io { engine ->
                     open(engine, _ui.value.current ?: return@io)
                     drainQueue(engine, sid, fin.outcome)
@@ -801,6 +803,23 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 null
             }
         }
+
+    // —— 聚焦态置顶（K-04，FFI 20 §1.20 A）：弹层自己拿结果画，错误用 focusError 说人话 ——
+
+    suspend fun focusState(sid: String): TtResult<dev.agentsoul.mobile.core.FocusStateView> = focusCall { it.focusState(sid) }
+
+    suspend fun focusPin(sid: String, input: dev.agentsoul.mobile.core.FocusPinInput): TtResult<dev.agentsoul.mobile.core.FocusStateView> =
+        focusCall { it.focusPin(sid, input) }
+
+    suspend fun focusUnpin(sid: String, pinId: String): TtResult<dev.agentsoul.mobile.core.FocusStateView> = focusCall { it.focusUnpin(sid, pinId) }
+
+    private suspend fun <T> focusCall(block: (SoulEngine) -> T): TtResult<T> = kotlinx.coroutines.withContext(Dispatchers.IO) {
+        try {
+            TtResult(block(holder.engine()), null, stale = false)
+        } catch (e: SoulException) {
+            TtResult(null, focusError(e), stale = false)
+        }
+    }
 
     // —— 检查点时间旅行（U-24，UI-CONTRACT §1.19 A）——
     // 时间轴弹层自己拿结果画；出错时返回 TtResult.error（中文），不写进 ui.error，免得和对话页的错误条混在一起。

@@ -435,16 +435,29 @@ async fn exec_journal_unknown_write_needs_confirmation() {
     let result_of = |h: &H, id: &str| frames(h).into_iter().find(|f| f.kind == "tool_result" && f.str_field("callId") == Some(id)).unwrap().str_field("content").unwrap().to_string();
     let ah = exec_journal::args_hash(&args);
 
-    // 用户批准：问了一次（默认档本来不问改动），执行了，可疑标记清掉
+    // 用户批准：问了一次（默认档本来不问改动），审批卡带原因，执行了，可疑标记清掉。
+    // 界面回了「本会话允许同类」也只当允许一次，不记同类许可
     let (h, dir) = setup(redo());
-    let ok = io(&h);
+    let mut ok = io(&h);
+    ok.for_session = true;
     h.lp.run(resume(&h), &ok, &CancellationToken::new()).await;
     let k1 = result_of(&h, "k1");
     assert!(k1.starts_with("[失败]") && k1.contains("结果不明"), "{k1}");
-    assert_eq!(ok.approvals.lock().unwrap().iter().map(|a| a.tool.as_str()).collect::<Vec<_>>(), ["write_file"]);
+    let asks = ok.approvals.lock().unwrap().clone();
+    assert_eq!(asks.iter().map(|a| a.tool.as_str()).collect::<Vec<_>>(), ["write_file"]);
+    assert_eq!((asks[0].reason_code, asks[0].reason.as_deref()), (Some(REASON_EXEC_DUPLICATE_SUSPECT), Some(REASON_EXEC_DUPLICATE_SUSPECT_TEXT)));
+    assert!(!frames(&h).iter().any(|f| f.kind == "event" && f.str_field("kind") == Some("permission-grant")), "可疑审批不记同类许可");
     assert!(!result_of(&h, "k2").contains("[失败]"), "{}", result_of(&h, "k2"));
     assert!(!exec_journal::is_suspect(&dir, "write_file", &ah));
     assert_eq!(exec_journal::phases(&dir).get("k2"), Some(&"done"));
+
+    // 普通审批不带原因（default 档问改动）
+    let h = harness(ScriptedLlm::new([Script::tools(vec![call("n1", "write_file", json!({"path": "n.md", "content": "1"}))]), Script::text("好")]));
+    h.lp.set_permission_mode(&h.sid, Some(PermissionMode::Default));
+    let plain = io(&h);
+    h.lp.run(TurnInput::user(&h.sid, "写"), &plain, &CancellationToken::new()).await;
+    let a = plain.approvals.lock().unwrap()[0].clone();
+    assert_eq!((a.reason_code, a.reason), (None, None));
 
     // 用户拒绝：没执行，照样可疑
     let (h, dir) = setup(redo());
@@ -1355,6 +1368,65 @@ async fn focus_state_enters_tail_and_persists() {
     assert!(last["segments"]["s1_focusState"].as_u64().unwrap() > 0, "{last}");
 }
 
+/// 情绪段（包尾里「情绪姿态」那一段）的正文。
+fn emotion_section(tail: &str) -> Option<String> {
+    let rest = tail.split("===== 情绪姿态 =====").nth(1)?;
+    Some(rest.split("\n\n=====").next().unwrap_or(rest).split("</runtime_tail>").next().unwrap_or("").trim().to_string())
+}
+
+/// K-21 情绪（按 MORPH Affect V4 对齐，使用者 / 群主 12-15 定）：
+/// - 普通用户回合每轮都带 L0 心境侧写；这一句冲激强时加 L1 应对姿态；只给自然语言，**没有裸数值**；带护栏；≤ 200 token；
+/// - 瞬态：情绪段不落帧，也不进下一轮的历史；
+/// - 自主回合（对应电脑端主动搭话）：侧写 + 这次的姿态，≤ 320 token，整轮不变；
+/// - 开关关掉以后不放。
+#[tokio::test]
+async fn emotion_observed_on_user_turns_and_cued_on_autonomy() {
+    let h = harness(ScriptedLlm::new([Script::text("好"), Script::text("好呀"), Script::tools(vec![call("c1", "todo_read", json!({}))]), Script::text("嗯"), Script::text("再说")]));
+    h.lp.run(TurnInput::user(&h.sid, "今天去超市买了菜"), &io(&h), &CancellationToken::new()).await;
+    let s0 = emotion_section(&h.llm.requests()[0].tail.clone().unwrap_or_default()).expect("L0 每轮都带");
+    assert!(s0.starts_with("（当前状态侧写：") && s0.contains(crate::emotion::GUARD) && !s0.contains("冲激引导"), "{s0}");
+    assert!(!s0.chars().any(|c| c.is_ascii_digit()), "严禁裸数值：{s0}");
+    assert!(crate::agent::context::estimate_tokens(&s0) <= crate::emotion::INJECT_MAX_TOKENS, "{s0}");
+    // 强冲激（敌意）：加 L1 应对姿态
+    h.lp.run(TurnInput::user(&h.sid, "滚，闭嘴，烦死了"), &io(&h), &CancellationToken::new()).await;
+    let s1 = emotion_section(&h.llm.requests()[1].tail.clone().unwrap_or_default()).unwrap();
+    assert!(s1.contains("（冲激引导：对方情绪很冲") && !s1.chars().any(|c| c.is_ascii_digit()), "L1：{s1}");
+    assert!(h.lp.emotion_state().affection < crate::emotion::BASE_AFFECTION, "依恋度被敌意拉低");
+    // 瞬态：不落帧、不进下一轮的历史
+    let frames = std::fs::read_to_string(h.lp.sessions.dir(&h.sid).unwrap().join(crate::session::store::FRAMES_FILE)).unwrap();
+    assert!(!frames.contains("当前状态侧写") && !frames.contains("冲激引导"), "情绪段不落帧");
+    // 自主回合：侧写 + 这次的姿态，整轮不变，≤ 320
+    h.lp.run(TurnInput { origin: Origin::Autonomy, ..TurnInput::user(&h.sid, "【自主】静默 25 分钟，阈值 15 分钟。") }, &io(&h), &CancellationToken::new()).await;
+    let reqs = h.llm.requests();
+    let body = serde_json::to_string(&reqs[2].messages).unwrap();
+    assert!(!body.contains("当前状态侧写") && !body.contains("冲激引导"), "上一轮的情绪段不进历史");
+    let (a1, a2) = (emotion_section(&reqs[2].tail.clone().unwrap()).unwrap(), emotion_section(&reqs[3].tail.clone().unwrap()).unwrap());
+    assert!(a1.contains("（自主时间：这次按「") && a1.contains(crate::emotion::GUARD) && !a1.chars().any(|c| c.is_ascii_digit()), "{a1}");
+    assert!(crate::agent::context::estimate_tokens(&a1) <= crate::emotion::AUTONOMY_INJECT_MAX_TOKENS);
+    assert_eq!(a1, a2, "整轮冻结");
+    // 换气质：落盘
+    assert!(h.lp.set_emotion_preset("calm") && !h.lp.set_emotion_preset("nope"));
+    assert_eq!(crate::emotion::load(&h.lp.env.paths).preset, "calm");
+    // 开关关掉：不再放情绪段，状态照样演化
+    h.lp.set_emotion_inject(false);
+    h.lp.run(TurnInput::user(&h.sid, "哈哈太好了，又搞定一个"), &io(&h), &CancellationToken::new()).await;
+    assert!(emotion_section(&h.llm.requests()[4].tail.clone().unwrap_or_default()).is_none());
+    assert!(!crate::emotion::load(&h.lp.env.paths).inject);
+}
+
+/// 公开场景（Safe-Projection）：打开以后 Desire 置 0，侧写不提亲近、想靠近这类私密语感。
+#[tokio::test]
+async fn emotion_public_scene_projects_safely() {
+    let h = harness(ScriptedLlm::new([Script::text("嗯"), Script::text("嗯嗯")]));
+    h.lp.run(TurnInput::user(&h.sid, "好想你，想抱你，贴贴，谢谢你一直陪我，有你真好"), &io(&h), &CancellationToken::new()).await;
+    assert!(h.lp.emotion_state().desire > 0.0, "私密受控场景 Desire 照常演化");
+    h.lp.set_emotion_public_scene(true);
+    assert_eq!(h.lp.emotion_state().desire, 0.0);
+    h.lp.run(TurnInput::user(&h.sid, "好想你，贴贴"), &io(&h), &CancellationToken::new()).await;
+    let s = emotion_section(&h.llm.requests()[1].tail.clone().unwrap_or_default()).unwrap();
+    assert!(!s.contains("想靠近") && !s.contains("很亲近"), "{s}");
+    assert_eq!(h.lp.emotion_state().desire, 0.0);
+}
 /// K-05：每一步在会话目录的 compile-manifests.jsonl 追加一行，零正文（对话、工具输出都不在里面），步号连着。
 #[tokio::test]
 async fn compile_manifest_one_line_per_step_without_text() {

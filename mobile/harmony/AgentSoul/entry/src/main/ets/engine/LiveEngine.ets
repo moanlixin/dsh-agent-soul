@@ -20,6 +20,14 @@ import fs from '@ohos.file.fs';
 import i18n from '@ohos.i18n';
 import {
   ApiTtsSettings,
+  BlindspotView,
+  CompileManifestView,
+  FocusConstraint,
+  FocusFile,
+  FocusNote,
+  FocusPinInput,
+  FocusPinKind,
+  FocusStateView,
   CheckpointDiff,
   CheckpointInfo,
   DiffPreview,
@@ -171,7 +179,12 @@ import {
   UserInput,
   WindowSource,
   memoryKeyCipher,
-  uniffiLoad
+  uniffiLoad,
+  EmotionPresetInfo,
+  EmotionStateView,
+  HygieneCounts,
+  HygieneEntry,
+  HygieneSample
 } from '@agentsoul/soulcore';
 import {
   AboutInfo,
@@ -325,8 +338,27 @@ import {
   RewindNoteInfo,
   RewindOutcomeInfo,
   RewindTicketInfo,
-  WatchdogInfo
+  WatchdogInfo,
+  BlindspotItem,
+  BlindspotSummary,
+  CompileStep,
+  FocusConstraintItem,
+  FocusFileItem,
+  FocusGoalItem,
+  FocusInfo,
+  FocusNoteItem,
+  FocusPinRequest,
+  FocusPinWhat,
+  FocusStepItem,
+  EmotionInfo,
+  EmotionPresetItem,
+  HygieneEntryItem,
+  HygieneSampleItem,
+  HygieneScanInfo,
+  HygieneTally
 } from './EngineApi';
+import { StageMood } from '../stage/logic/StageMood';
+import { EmotionTint } from '../stage/logic/EmotionTint';
 import {
   noteTurnStarted,
   publishAttention,
@@ -790,6 +822,97 @@ function frame(f: FrameView): FrameItem {
   return x;
 }
 
+// —— FFI 20（§1.20）的转换 ——
+
+function focusInfo(s: FocusStateView): FocusInfo {
+  const g = s.goal;
+  const st = s.currentStep;
+  let goal: FocusGoalItem | undefined = undefined;
+  if (g !== undefined) {
+    const gi: FocusGoalItem = { pinId: g.pinId, text: g.text, source: g.source, pinned: g.pinned };
+    goal = gi;
+  }
+  let step: FocusStepItem | undefined = undefined;
+  if (st !== undefined) {
+    const si: FocusStepItem = { title: st.title, status: st.status, completed: st.completed, total: st.total };
+    step = si;
+  }
+  const x: FocusInfo = {
+    goal: goal,
+    constraints: s.constraints.map((c: FocusConstraint) => {
+      const y: FocusConstraintItem = { pinId: c.pinId, text: c.text, source: c.source, reference: c.reference, pinned: c.pinned };
+      return y;
+    }),
+    activeFiles: s.activeFiles.map((f: FocusFile) => {
+      const y: FocusFileItem = { pinId: f.pinId, path: f.path, op: f.op, pinned: f.pinned, touchedAt: Number(f.touchedAt) };
+      return y;
+    }),
+    currentStep: step,
+    notes: s.notes.map((n: FocusNote) => {
+      const y: FocusNoteItem = { pinId: n.pinId, text: n.text };
+      return y;
+    }),
+    updatedAt: s.updatedAt,
+    renderTokens: s.renderTokens,
+    truncated: s.truncated
+  };
+  return x;
+}
+
+function focusKindOf(k: FocusPinWhat): FocusPinKind {
+  if (k === FocusPinWhat.Goal) {
+    return FocusPinKind.Goal;
+  }
+  if (k === FocusPinWhat.Constraint) {
+    return FocusPinKind.Constraint;
+  }
+  if (k === FocusPinWhat.File) {
+    return FocusPinKind.File;
+  }
+  return FocusPinKind.Note;
+}
+
+function blindspotItem(b: BlindspotView): BlindspotItem {
+  const x: BlindspotItem = {
+    topic: b.topic,
+    status: b.status,
+    abstainCount: b.abstainCount,
+    lastReason: b.lastReason,
+    firstSeenAt: b.firstSeenAt,
+    lastAbstainAt: b.lastAbstainAt,
+    resolvedAt: b.resolvedAt,
+    resolvedByPtr: b.resolvedByPtr,
+    samples: b.samples
+  };
+  return x;
+}
+
+function compileStep(m: CompileManifestView): CompileStep {
+  const x: CompileStep = {
+    manifestId: m.manifestId,
+    step: m.step,
+    anchorSeq: m.anchorSeq !== undefined ? Number(m.anchorSeq) : undefined,
+    at: m.at,
+    model: m.model,
+    staticCore: Number(m.staticCore),
+    focusState: Number(m.focusState),
+    compiledMemory: Number(m.compiledMemory),
+    hotDialog: Number(m.hotDialog),
+    currentInput: Number(m.currentInput),
+    total: Number(m.total),
+    budget: Number(m.budget),
+    prefixStable: m.prefixStable,
+    prefixMatchRatio: m.prefixMatchRatio,
+    breakReason: m.breakReason,
+    cacheReadTokens: Number(m.cacheReadTokens),
+    cacheWriteTokens: Number(m.cacheWriteTokens),
+    trimmedRounds: m.trimmedRounds,
+    trimmedMaterials: m.trimmedMaterials,
+    stepMaskedResults: m.stepMaskedResults,
+    stepMaskSavedTokens: Number(m.stepMaskSavedTokens)
+  };
+  return x;
+}
 // —— FFI 19（§1.19）的转换 ——
 
 function rewindNote(m: RewindMark): RewindNoteInfo {
@@ -1059,7 +1182,8 @@ function toUpdate(ev: TurnEvent): TurnUpdate | null {
           tool: ev.request.tool,
           level: levelText(ev.request.level),
           argsPreview: ev.request.argsPreview,
-          expiresInSec: ev.request.expiresInSec
+          expiresInSec: ev.request.expiresInSec,
+          reason: optText(ev.request.reason)
         }
       };
       return u;
@@ -1581,6 +1705,23 @@ function optText(s: string | null | undefined): string | undefined {
 }
 
 /** u32 参数：小数向下取整，负数、NaN 当 0，超了按上限（绑定直接把 number 交给原生层，不替我们夹）。 */
+function hygieneTally(c: HygieneCounts): HygieneTally {
+  const x: HygieneTally = { injection: c.injection, secondhandTranscript: c.secondhandTranscript, duplicateLedger: c.duplicateLedger, manual: c.manual };
+  return x;
+}
+
+function emotionInfo(s: EmotionStateView): EmotionInfo {
+  const x: EmotionInfo = {
+    valence: s.valence,
+    arousal: s.arousal,
+    intensity: s.intensity,
+    dominant: s.dominant,
+    dominantLabel: s.dominantLabel,
+    preset: s.preset
+  };
+  return x;
+}
+
 function u32(n: number): number {
   if (!Number.isFinite(n) || n <= 0) {
     return 0;
@@ -2570,6 +2711,12 @@ export class LiveEngine implements EngineApi {
         if (ev.tag === 'Finished') {
           done = true;
           reportTurnEnded(turnId, turnEnd(ev.summary), ev.summary.steps, sessionId, origin);
+          // 回合结束时内核顺带给的情绪（FFI 21 §1.21 B），更新灵境底色
+          const emo = ev.summary.emotion;
+          if (emo !== undefined) {
+            const tint: EmotionTint = { valence: emo.valence, arousal: emo.arousal, dominant: emo.dominant };
+            StageMood.setEmotion(tint);
+          }
         }
       }
       // 回合已经结束且全部取完：nextBatch 会立即返回空列表
@@ -2633,6 +2780,131 @@ export class LiveEngine implements EngineApi {
     // 范围由引擎判（Invalid 的 field 是字段名）；这里只挡负数、小数，免得到了原生层被截断
     const s = huanqiSettingsOf(settings);
     return this.wrap<HuanqiConfig>(() => huanqiConfig(this.engine.setHuanqiSettings(s)));
+  }
+
+  // —— FFI 20（§1.20） ——
+
+  async focusState(sessionId: string): Promise<FocusInfo> {
+    return this.wrap<FocusInfo>(() => focusInfo(this.engine.focusState(sessionId)));
+  }
+
+  async focusPin(sessionId: string, request: FocusPinRequest): Promise<FocusInfo> {
+    const input: FocusPinInput = { kind: focusKindOf(request.kind), id: request.id, text: request.text, path: request.path };
+    return this.wrap<FocusInfo>(() => focusInfo(this.engine.focusPin(sessionId, input)));
+  }
+
+  async focusUnpin(sessionId: string, pinId: string): Promise<FocusInfo> {
+    return this.wrap<FocusInfo>(() => focusInfo(this.engine.focusUnpin(sessionId, pinId)));
+  }
+
+  async blindspots(limit: number): Promise<BlindspotSummary | null> {
+    try {
+      const o = this.engine.blindspots(u32(limit));
+      const x: BlindspotSummary = {
+        openCount: o.openCount,
+        resolvedCount: o.resolvedCount,
+        totalCount: o.totalCount,
+        items: o.items.map((b: BlindspotView) => blindspotItem(b))
+      };
+      return x;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  async resolveBlindspot(topic: string, sourcePtr?: string): Promise<BlindspotItem | null> {
+    return this.wrap<BlindspotItem | null>(() => {
+      const r = this.engine.resolveBlindspot(topic, optText(sourcePtr));
+      return r !== undefined ? blindspotItem(r) : null;
+    });
+  }
+
+  async compileManifests(sessionId: string, limit: number): Promise<CompileStep[]> {
+    return this.wrap<CompileStep[]>(() => this.engine.compileManifests(sessionId, u32(limit)).map((m: CompileManifestView) => compileStep(m)));
+  }
+
+  async remoteSyncInterval(): Promise<number> {
+    try {
+      return this.engine.remoteSyncInterval();
+    } catch (e) {
+      return 60;
+    }
+  }
+
+  async setRemoteSyncInterval(secs: number): Promise<void> {
+    return this.wrap<void>(() => this.engine.setRemoteSyncInterval(u32(secs)));
+  }
+
+  // —— FFI 21（§1.21）：扫描、净化是异步的，其余同步、会抛 ——
+
+  async hygieneScan(limit: number): Promise<HygieneScanInfo | null> {
+    try {
+      const s = await this.engine.hygieneScan(u32(limit), undefined);
+      const x: HygieneScanInfo = {
+        scannedUnits: s.scannedUnits,
+        findings: hygieneTally(s.findings),
+        quarantined: hygieneTally(s.quarantined),
+        samples: s.samples.map((p: HygieneSample) => {
+          const y: HygieneSampleItem = { pointer: p.pointer, kind: p.kind, reason: p.reason, preview: p.preview };
+          return y;
+        }),
+        nextCursor: s.nextCursor
+      };
+      return x;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  async hygienePurify(limit: number): Promise<number> {
+    try {
+      const r = await this.engine.hygienePurify(false, u32(limit));
+      return r.added;
+    } catch (e) {
+      throw mapError(e as Error);
+    }
+  }
+
+  async hygieneQuarantined(limit: number): Promise<HygieneEntryItem[]> {
+    try {
+      return this.engine.hygieneQuarantined(u32(limit)).map((h: HygieneEntry) => {
+        const y: HygieneEntryItem = { pointer: h.pointer, kind: h.kind, reason: h.reason, quarantinedAt: h.quarantinedAt };
+        return y;
+      });
+    } catch (e) {
+      return [];
+    }
+  }
+
+  async hygieneQuarantine(pointers: string[]): Promise<number> {
+    return this.wrap<number>(() => this.engine.hygieneQuarantine(pointers, undefined).added);
+  }
+
+  async hygieneRestore(pointers: string[], all: boolean): Promise<number> {
+    return this.wrap<number>(() => this.engine.hygieneRestore(pointers, all).restored);
+  }
+
+  async emotionState(): Promise<EmotionInfo | null> {
+    try {
+      return emotionInfo(this.engine.emotionState());
+    } catch (e) {
+      return null;
+    }
+  }
+
+  async emotionPresets(): Promise<EmotionPresetItem[]> {
+    try {
+      return this.engine.emotionPresets().map((p: EmotionPresetInfo) => {
+        const y: EmotionPresetItem = { code: p.code, label: p.label, description: p.description, current: p.current };
+        return y;
+      });
+    } catch (e) {
+      return [];
+    }
+  }
+
+  async setEmotionPreset(code: string): Promise<void> {
+    return this.wrap<void>(() => this.engine.setEmotionPreset(code));
   }
 
   // —— 检查点时间旅行（FFI 19，§1.19 A）：绑定里都是同步、会抛 ——

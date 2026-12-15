@@ -17,6 +17,8 @@ struct EngineError: Error, LocalizedError, Equatable {
 
     /// 引擎没有检查点时间旅行（FFI 19）。
     static let unsupportedTimeTravel = EngineError(message: "这个引擎不支持检查点时间轴", code: "UNSUPPORTED")
+    /// 引擎没有 FFI 20 的写操作（假引擎）。
+    static let unsupportedFfi20 = EngineError(message: "这个引擎不支持这项操作", code: "UNSUPPORTED")
 }
 
 /// 把任意错误翻成一句话：引擎错误直接用它的话，其余加「出错了：」。
@@ -210,6 +212,8 @@ struct ApprovalPrompt: Identifiable, Equatable {
     var id: String
     var tool: String
     var level: String
+    /// 审批原因（FFI 21 §1.21 C）：内核写好的中文说明，原样显示在标题下面；没有是 nil。
+    var reason: String? = nil
     var argsPreview: String
     var expiresInSec: UInt32
 }
@@ -355,6 +359,44 @@ protocol EngineApi: AnyObject {
     func rewindPreview(sessionId: String, checkpointId: String) async throws -> RewindTicket
     /// 回溯第二步。令牌作废报 Gate(REWIND_STALE) 或 Invalid(REWIND_TOKEN_INVALID)，要重新预览。
     func rewindToCheckpoint(sessionId: String, checkpointId: String, confirmToken: String) async throws -> RewindOutcome
+
+    // —— FFI 20（§1.20）：聚焦态置顶、盲区、编译清单、远程定时同步 ——
+
+    /// 聚焦态；没有 focus.json 给空的。
+    func focusState(sessionId: String) async throws -> FocusInfo
+    /// 置顶一项，从下一步起生效。便签满了报 Invalid(FOCUS_PIN_LIMIT)，置顶合计超 600 token 报 Invalid(FOCUS_PIN_BUDGET)。
+    func focusPin(sessionId: String, _ request: FocusPinRequest) async throws -> FocusInfo
+    /// 取消置顶（便签是删除）；pinId 原样用条目给的。
+    func focusUnpin(sessionId: String, pinId: String) async throws -> FocusInfo
+    /// 盲区总览（limit 1..200）。
+    func blindspots(limit: UInt32) async -> BlindspotSummary?
+    /// 人工解盲；sourcePtr 记进 resolvedByPtr。找不到返回 nil。
+    func resolveBlindspot(topic: String, sourcePtr: String?) async throws -> BlindspotItem?
+    /// 编译清单，最新的在前。
+    func compileManifests(sessionId: String, limit: UInt32) async throws -> [CompileStep]
+    /// 远程定时同步间隔（秒，0 = 关）。
+    func remoteSyncInterval() async -> UInt32
+    /// 设定时同步间隔：0 或 10..3600，其余报 Invalid(field = secs)。
+    func setRemoteSyncInterval(_ secs: UInt32) async throws
+
+    // —— FFI 21（§1.21）：可逆自净、情绪 ——
+
+    /// 只读扫描一页（三类：系统注入、二手转录、账本重复的旧副本）。
+    func hygieneScan(limit: UInt32) async -> HygieneScanInfo?
+    /// 把扫出来的记进隔离（零删除），返回实际新隔离的条数。
+    func hygienePurify(limit: UInt32) async throws -> UInt32
+    /// 当前隔离的条目，新的在前。
+    func hygieneQuarantined(limit: UInt32) async -> [HygieneEntryItem]
+    /// 手动隔离（手机独有）：只收会话帧和账本门牌。返回实际新隔离的条数。
+    func hygieneQuarantine(pointers: [String]) async throws -> UInt32
+    /// 按门牌或全量恢复，返回恢复了几条。
+    func hygieneRestore(pointers: [String], all: Bool) async throws -> UInt32
+    /// 当前情绪；拿不到 nil。
+    func emotionState() async -> EmotionInfo?
+    /// 五档气质预设。
+    func emotionPresets() async -> [EmotionPresetItem]
+    /// 换气质预设，立即生效。
+    func setEmotionPreset(_ code: String) async throws
 
     // —— 账本（§1.6、§1.17 F）——
 
@@ -529,6 +571,28 @@ extension EngineApi {
     func rewindToCheckpoint(sessionId: String, checkpointId: String, confirmToken: String) async throws -> RewindOutcome {
         throw EngineError.unsupportedTimeTravel
     }
+
+    // FFI 20：没有实现的引擎（假引擎）读的给空、写的报「不支持」
+    func focusState(sessionId: String) async throws -> FocusInfo {
+        FocusInfo(goal: nil, constraints: [], activeFiles: [], currentStep: nil, notes: [], updatedAt: nil, renderTokens: 0, truncated: false)
+    }
+    func focusPin(sessionId: String, _ request: FocusPinRequest) async throws -> FocusInfo { throw EngineError.unsupportedFfi20 }
+    func focusUnpin(sessionId: String, pinId: String) async throws -> FocusInfo { throw EngineError.unsupportedFfi20 }
+    func blindspots(limit: UInt32) async -> BlindspotSummary? { nil }
+    func resolveBlindspot(topic: String, sourcePtr: String?) async throws -> BlindspotItem? { throw EngineError.unsupportedFfi20 }
+    func compileManifests(sessionId: String, limit: UInt32) async throws -> [CompileStep] { [] }
+    func remoteSyncInterval() async -> UInt32 { 60 }
+    func setRemoteSyncInterval(_ secs: UInt32) async throws { throw EngineError.unsupportedFfi20 }
+
+    // FFI 21：假引擎读的给空、写的报「不支持」
+    func hygieneScan(limit: UInt32) async -> HygieneScanInfo? { nil }
+    func hygienePurify(limit: UInt32) async throws -> UInt32 { throw EngineError.unsupportedFfi20 }
+    func hygieneQuarantined(limit: UInt32) async -> [HygieneEntryItem] { [] }
+    func hygieneQuarantine(pointers: [String]) async throws -> UInt32 { throw EngineError.unsupportedFfi20 }
+    func hygieneRestore(pointers: [String], all: Bool) async throws -> UInt32 { throw EngineError.unsupportedFfi20 }
+    func emotionState() async -> EmotionInfo? { nil }
+    func emotionPresets() async -> [EmotionPresetItem] { [] }
+    func setEmotionPreset(_ code: String) async throws { throw EngineError.unsupportedFfi20 }
 
     /// 不带思考挡位地选模型（不发思考参数）。
     func selectModel(provider: String, model: String) async throws -> Readiness {

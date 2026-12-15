@@ -37,6 +37,9 @@ struct ChatContent: View {
     @State private var lungStats: ContextSlots? = nil
     /// 换气时间轴弹层（U-24）。
     @State private var showTimeline = false
+    /// 聚焦弹层、编译清单弹层（FFI 20 §1.20 A、D）。
+    @State private var showFocus = false
+    @State private var showCompile = false
 
     init(engine: EngineApi) {
         _model = StateObject(wrappedValue: ChatModel(engine: engine))
@@ -203,6 +206,17 @@ struct ChatContent: View {
                 AskSheet(prompt: a) { reply in model.answer(a, reply) }
                     .soulThemed()
             }
+            // 聚焦 · 目标和约束、这一步怎么拼的（FFI 20 §1.20 A、D）：肺活量条展开后打开
+            .sheet(isPresented: $showFocus) {
+                if let sid = model.currentId {
+                    FocusSheet(engine: model.engine, sessionId: sid).soulThemed()
+                }
+            }
+            .sheet(isPresented: $showCompile) {
+                if let sid = model.currentId {
+                    CompileManifestsSheet(engine: model.engine, sessionId: sid).soulThemed()
+                }
+            }
             // 换气时间轴 · 检查点时间旅行（U-24）：肺活量条展开后点「时间轴」打开
             .sheet(isPresented: $showTimeline) {
                 if let sid = model.currentId {
@@ -221,7 +235,8 @@ struct ChatContent: View {
                     .accessibilityIdentifier("approve_button")
                 Button("拒绝", role: .cancel) { model.approve(req, false) }
             } message: { req in
-                Text("能力等级 \(req.level) · 工具：\(req.tool)\n\(req.argsPreview)\n\(req.expiresInSec) 秒内有效；批准一次只对这一次调用有效。")
+                // 审批原因（FFI 21 §1.21 C）：内核写好的中文说明，放在最前面
+                Text((req.reason.map { $0 + "\n" } ?? "") + "能力等级 \(req.level) · 工具：\(req.tool)\n\(req.argsPreview)\n\(req.expiresInSec) 秒内有效；批准一次只对这一次调用有效。")
             }
             .onChange(of: picked) { items in
                 guard !items.isEmpty else { return }
@@ -250,6 +265,8 @@ struct ChatContent: View {
             .onChange(of: bus.generation) { _ in
                 showModelSheet = false
                 showTimeline = false
+                showFocus = false
+                showCompile = false
                 echoTarget = nil
                 Task { await model.engineRestarted() }
             }
@@ -274,7 +291,7 @@ struct ChatContent: View {
         if let v = model.vitals, v.windowTokens > 0 {
             ChatLungBar(vitals: v, compacting: model.compacting, busy: model.live != nil, onCompact: { useModel in
                 model.compact(useModel: useModel)
-            }, stats: lungStats, onTimeline: { showTimeline = true })
+            }, stats: lungStats, onTimeline: { showTimeline = true }, onFocus: { showFocus = true }, onCompile: { showCompile = true })
             // 体征一变（估算 token 变了、换了会话）就重读一次上一轮的上下文统计（三段式肺活量）
             .task(id: "\(model.currentId ?? "")#\(v.estimatedTokens)") {
                 lungStats = nil
